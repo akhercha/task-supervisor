@@ -1,8 +1,8 @@
 [package]
 name = "task-supervisor"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 categories = ["asynchronous"]
 description = "Supervisor for long-lived tokio tasks: restarts with backoff, graceful shutdown, runtime control"
 authors = ["akhercha <adel@pragma.build>"]
@@ -12,10 +12,10 @@ license = "MIT"
 exclude = [".github/", ".omp/", "Makefile"]
 
 [dependencies]
-tokio = { version = "1.21", features = ["rt", "sync", "macros", "time"] }
+tokio = { version = "1.28.2", features = ["rt", "sync", "macros", "time"] }
 tokio-util = "0.7.12"
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1.29", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util", "signal"] }

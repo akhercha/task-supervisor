@@ -1,22 +1,20 @@
 use std::time::Duration;
 
-use task_supervisor::{CancellationToken, SupervisedTask, SupervisorBuilder, TaskResult};
+use task_supervisor::{task_fn, CancellationToken, SupervisedTask, SupervisorBuilder, TaskResult};
 
-/// Prints a line every second; fails on its fifth tick to show restarts.
-#[derive(Clone)]
 struct Ticker {
     label: &'static str,
 }
 
 impl SupervisedTask for Ticker {
-    async fn run(self, cancel: CancellationToken) -> TaskResult {
+    async fn run(&mut self, cancel: CancellationToken) -> TaskResult {
         for tick in 1.. {
             tokio::select! {
-                _ = cancel.cancelled() => {
+                () = cancel.cancelled() => {
                     println!("[{}] stopping cleanly", self.label);
                     return Ok(());
                 }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
                     println!("[{}] tick {tick}", self.label);
                     if tick == 5 {
                         return Err("tick 5 always fails".into());
@@ -39,15 +37,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .spawn();
 
     tokio::time::sleep(Duration::from_secs(3)).await;
-    handle.add_task("b", Ticker { label: "b" }).await?;
+    handle
+        .add_task(
+            "b",
+            task_fn(|cancel| async move {
+                cancel
+                    .run_until_cancelled(tokio::time::sleep(Duration::from_secs(30)))
+                    .await;
+                Ok(())
+            }),
+        )
+        .await?;
 
     tokio::time::sleep(Duration::from_secs(4)).await;
-    println!("statuses: {:?}", handle.task_statuses().await?);
+    println!("infos: {:?}", handle.task_infos().await?);
 
     handle.restart_task("a").await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     handle.kill_task("b").await?;
     println!("b: {}", handle.task_status("b").await?);
+    handle.remove_task("b").await?;
 
     handle.shutdown().await?;
     println!("supervisor stopped");

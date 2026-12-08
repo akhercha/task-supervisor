@@ -17,5 +17,7 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: rustup toolchain install 1.75 --profile minimal
-      - run: cargo +1.75 check --locked --lib
+      - run: rustup toolchain install 1.85 --profile minimal
+      - run: cargo +1.85 generate-lockfile
+      - run: cargo +1.85 test --all-targets
+      - run: cargo +1.85 test --doc
