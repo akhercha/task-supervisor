@@ -105,12 +105,31 @@ fn wait_reports_runtime_abort_and_spawn_on_works_outside_ambient_runtime() {
     let handle = SupervisorBuilder::new()
         .with_task("t", Stubborn)
         .spawn_on(runtime.handle());
+    let waiter = handle.waiter();
     drop(runtime);
 
+    assert_eq!(handle.try_outcome(), Some(Err(SupervisorError::Aborted)));
+    assert_eq!(waiter.try_outcome(), Some(Err(SupervisorError::Aborted)));
     let other = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     assert_eq!(other.block_on(handle.wait()), Err(SupervisorError::Aborted));
+}
+
+#[tokio::test]
+async fn kill_pending_at_shutdown_on_stubborn_task_resolves_ok() {
+    pause();
+    let handle = SupervisorBuilder::new()
+        .with_stop_timeout(Duration::from_millis(200))
+        .with_task("t", Stubborn)
+        .spawn();
+
+    let h = handle.clone();
+    let kill = tokio::spawn(async move { h.kill_task("t").await });
+    sleep_ms(1).await;
+    handle.shutdown().await.unwrap();
+
+    assert_eq!(kill.await.unwrap(), Ok(()));
 }
 
 #[tokio::test]

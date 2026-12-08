@@ -363,7 +363,28 @@ async fn replace_and_remove_task_manage_dynamic_slots_and_free_resources() {
 }
 
 #[tokio::test]
-async fn kill_resolves_when_task_panics_during_stop_or_drop() {
+async fn kill_resolves_immediately_when_task_panics_during_stop() {
+    struct PanicsOnCancel;
+    impl SupervisedTask for PanicsOnCancel {
+        async fn run(&mut self, cancel: CancellationToken) -> TaskResult {
+            cancel.cancelled().await;
+            panic!("cleanup panicked");
+        }
+    }
+
+    pause();
+    let handle = builder().spawn();
+    handle.add_task("t", PanicsOnCancel).await.unwrap();
+
+    let started = Instant::now();
+    handle.kill_task("t").await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(10));
+    assert_eq!(handle.task_status("t").await.unwrap(), TaskStatus::Killed);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn kill_resolves_when_task_panics_during_drop() {
     struct PanickingGuard;
     impl Drop for PanickingGuard {
         fn drop(&mut self) {
@@ -394,6 +415,103 @@ async fn kill_resolves_when_task_panics_during_stop_or_drop() {
         handle.task_status("drop_panic").await.unwrap(),
         TaskStatus::Killed
     );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_then_readd_same_name_ignores_stale_backoff_timer() {
+    pause();
+    let handle = SupervisorBuilder::new()
+        .with_base_restart_delay(Duration::from_millis(100))
+        .with_max_restart_delay(Duration::from_millis(100))
+        .with_restart_jitter(0.0)
+        .spawn();
+
+    handle.add_task("worker", Failing::default()).await.unwrap();
+    sleep_ms(1).await;
+    assert_eq!(
+        handle.task_status("worker").await.unwrap(),
+        TaskStatus::Restarting
+    );
+
+    handle.remove_task("worker").await.unwrap();
+
+    let second = Failing::default();
+    handle
+        .add_task_with_policy(
+            "worker",
+            second.clone(),
+            TaskPolicy::new()
+                .with_base_restart_delay(Duration::from_secs(60))
+                .with_restart_jitter(0.0),
+        )
+        .await
+        .unwrap();
+    sleep_ms(10).await;
+    assert_eq!(runs(&second.runs), 1);
+
+    // At t=150ms the removed slot's 100ms timer fires; it must NOT start `second`!
+    sleep_ms(200).await;
+    assert_eq!(runs(&second.runs), 1);
+    assert_eq!(
+        handle.task_status("worker").await.unwrap(),
+        TaskStatus::Restarting
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn superseded_restart_does_not_clear_consecutive_failures_and_replace_resets_all_counters() {
+    pause();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+
+    let handle = SupervisorBuilder::new()
+        .with_base_restart_delay(Duration::from_millis(20))
+        .with_restart_jitter(0.0)
+        .with_stop_timeout(Duration::from_millis(100))
+        .with_task(
+            "t",
+            task_fn(move |_cancel| {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n == 1 {
+                        Err("first run fails".into())
+                    } else {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            }),
+        )
+        .spawn();
+
+    // Run 1 fails (`consecutive_failures == 1`), Run 2 starts at 20ms and hangs.
+    sleep_ms(30).await;
+    assert_eq!(handle.task_info("t").await.unwrap().consecutive_failures, 1);
+
+    // Start a restart, then supersede it with `kill_task` before `stop_timeout` expires.
+    let h = handle.clone();
+    let restart = tokio::spawn(async move { h.restart_task("t").await });
+    sleep_ms(5).await;
+    handle.kill_task("t").await.unwrap();
+    assert!(matches!(
+        restart.await.unwrap(),
+        Err(SupervisorHandleError::Superseded(_))
+    ));
+    let killed_info = handle.task_info("t").await.unwrap();
+    assert_eq!(killed_info.consecutive_failures, 1);
+    assert_eq!(killed_info.total_failures, 2);
+
+    // `replace_task` installs a new task with clean counters.
+    handle
+        .replace_task("t", Cooperative::default())
+        .await
+        .unwrap();
+    let replaced_info = handle.task_info("t").await.unwrap();
+    assert_eq!(replaced_info.consecutive_failures, 0);
+    assert_eq!(replaced_info.total_failures, 0);
+    assert_eq!(replaced_info.last_failure, None);
     handle.shutdown().await.unwrap();
 }
 

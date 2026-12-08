@@ -90,40 +90,58 @@ pub type TaskError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// Outcome of one execution of a [`SupervisedTask`].
 pub type TaskResult = Result<(), TaskError>;
 
-/// Marks a [`TaskError`] as fatal so the supervisor skips retries and moves
-/// the task straight to [`TaskStatus::Dead`].
+// Hidden source node so `is_permanent` still detects `PermanentError` after
+// conversion through `anyhow::Error` (whose `StdError::source` delegates directly
+// to the root error's `source()`).
 #[derive(Debug)]
-pub struct PermanentError(TaskError);
+struct PermanentMarker(TaskError);
 
-impl PermanentError {
-    /// Wraps `err` as a non-retryable error. Converts into [`TaskError`] via `?` or `.into()`.
-    #[must_use]
-    pub fn new(err: impl Into<TaskError>) -> Self {
-        Self(err.into())
-    }
-
-    /// Wraps `err` directly into a boxed [`TaskError`].
-    #[must_use]
-    pub fn boxed(err: impl Into<TaskError>) -> TaskError {
-        Box::new(Self(err.into()))
-    }
-
-    /// Unwraps the inner error.
-    #[must_use]
-    pub fn into_inner(self) -> TaskError {
-        self.0
-    }
-}
-
-impl fmt::Display for PermanentError {
+impl fmt::Display for PermanentMarker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
 
-impl std::error::Error for PermanentError {
+impl std::error::Error for PermanentMarker {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+/// Marks a [`TaskError`] as fatal so the supervisor skips retries and moves
+/// the task straight to [`TaskStatus::Dead`].
+#[derive(Debug)]
+pub struct PermanentError(PermanentMarker);
+
+impl PermanentError {
+    /// Wraps `err` as a non-retryable error. Converts into [`TaskError`] via `?` or `.into()`.
+    #[must_use]
+    pub fn new(err: impl Into<TaskError>) -> Self {
+        Self(PermanentMarker(err.into()))
+    }
+
+    /// Wraps `err` directly into a boxed [`TaskError`].
+    #[must_use]
+    pub fn boxed(err: impl Into<TaskError>) -> TaskError {
+        Box::new(Self::new(err))
+    }
+
+    /// Unwraps the inner error.
+    #[must_use]
+    pub fn into_inner(self) -> TaskError {
+        self.0 .0
+    }
+}
+
+impl fmt::Display for PermanentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0 .0, f)
+    }
+}
+
+impl std::error::Error for PermanentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
     }
 }
 
@@ -242,6 +260,9 @@ impl SupervisedTask for BoxedTask {
     }
 }
 
+// Reused across runs of a `Slot` to isolate supervisor-initiated stops from task
+// self-cancellation without paying `CancellationToken::child_token()`'s 2 heap
+// allocations and parent-mutex lock on every run.
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
     notify: Notify,
@@ -373,13 +394,26 @@ fn classify_result(result: TaskResult) -> RunOutcome {
     match result {
         Ok(()) => RunOutcome::Completed,
         Err(err) => {
+            let permanent = is_permanent(&*err);
             let formatted: Arc<str> = Arc::from(ErrorChain(&*err).to_string());
-            if err.is::<PermanentError>() {
+            if permanent {
                 RunOutcome::Permanent(formatted)
             } else {
                 RunOutcome::Error(formatted)
             }
         }
+    }
+}
+
+fn is_permanent(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if err.is::<PermanentError>() || err.is::<PermanentMarker>() {
+            return true;
+        }
+        let Some(source) = err.source() else {
+            return false;
+        };
+        err = source;
     }
 }
 
@@ -509,6 +543,7 @@ pub struct TaskInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorEvent {
     /// A task run started.
+    #[non_exhaustive]
     TaskStarted {
         /// Task name.
         task: Arc<str>,
@@ -516,11 +551,13 @@ pub enum SupervisorEvent {
         generation: u64,
     },
     /// A task run returned `Ok(())`.
+    #[non_exhaustive]
     TaskCompleted {
         /// Task name.
         task: Arc<str>,
     },
     /// A task run failed and was scheduled to restart after `delay`.
+    #[non_exhaustive]
     TaskFailed {
         /// Task name.
         task: Arc<str>,
@@ -530,6 +567,7 @@ pub enum SupervisorEvent {
         delay: Duration,
     },
     /// A task permanently failed (retry limit reached or [`PermanentError`]).
+    #[non_exhaustive]
     TaskDead {
         /// Task name.
         task: Arc<str>,
@@ -537,6 +575,7 @@ pub enum SupervisorEvent {
         failure: FailureKind,
     },
     /// A task stopped via [`SupervisorHandle::kill_task`](crate::SupervisorHandle::kill_task).
+    #[non_exhaustive]
     TaskKilled {
         /// Task name.
         task: Arc<str>,
@@ -544,6 +583,7 @@ pub enum SupervisorEvent {
         timed_out: bool,
     },
     /// A task slot was deleted via [`SupervisorHandle::remove_task`](crate::SupervisorHandle::remove_task).
+    #[non_exhaustive]
     TaskRemoved {
         /// Task name.
         task: Arc<str>,
@@ -566,34 +606,51 @@ pub(crate) struct RunExit {
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, SupervisorHandleError>>;
 
-pub(crate) enum StopTarget {
-    Kill {
-        waiters: Vec<Reply<()>>,
-    },
-    Restart {
-        replacement: Option<Box<dyn DynTask>>,
+pub(crate) enum StopAction {
+    Kill,
+    Restart,
+    Replace {
+        task: Box<dyn DynTask>,
         policy: Option<TaskPolicy>,
-        waiters: Vec<Reply<()>>,
     },
-    Remove {
-        waiters: Vec<Reply<()>>,
-    },
+    Remove,
 }
 
-impl StopTarget {
+impl StopAction {
+    pub(crate) fn can_coalesce_with(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Kill, Self::Kill)
+                | (Self::Restart, Self::Restart)
+                | (Self::Remove, Self::Remove)
+        )
+    }
+
+    pub(crate) const fn label(&self) -> &'static str {
+        match self {
+            Self::Kill => "kill requested",
+            Self::Restart => "restart requested",
+            Self::Replace { .. } => "replace requested",
+            Self::Remove => "remove requested",
+        }
+    }
+}
+
+pub(crate) struct PendingStop {
+    pub(crate) action: StopAction,
+    pub(crate) waiters: Vec<Reply<()>>,
+}
+
+impl PendingStop {
     pub(crate) fn supersede(self, name: &str) {
-        let waiters = match self {
-            Self::Kill { waiters } | Self::Restart { waiters, .. } | Self::Remove { waiters } => {
-                waiters
-            }
-        };
-        for waiter in waiters {
+        for waiter in self.waiters {
             let _ = waiter.send(Err(SupervisorHandleError::Superseded(name.to_owned())));
         }
     }
 }
 
 pub(crate) struct Slot {
+    pub(crate) id: u64,
     pub(crate) name: Arc<str>,
     pub(crate) status: TaskStatus,
     pub(crate) policy: TaskPolicy,
@@ -605,12 +662,13 @@ pub(crate) struct Slot {
     pub(crate) consecutive_failures: u32,
     pub(crate) total_failures: u64,
     pub(crate) last_failure: Option<FailureKind>,
-    pub(crate) stop_target: Option<StopTarget>,
+    pub(crate) pending_stop: Option<PendingStop>,
 }
 
 impl Slot {
-    pub(crate) fn new(name: Arc<str>, task: Box<dyn DynTask>, policy: TaskPolicy) -> Self {
+    pub(crate) fn new(id: u64, name: Arc<str>, task: Box<dyn DynTask>, policy: TaskPolicy) -> Self {
         Self {
+            id,
             name,
             status: TaskStatus::Killed,
             policy,
@@ -622,7 +680,7 @@ impl Slot {
             consecutive_failures: 0,
             total_failures: 0,
             last_failure: None,
-            stop_target: None,
+            pending_stop: None,
         }
     }
 
@@ -652,7 +710,9 @@ impl fmt::Display for ErrorChain<'_> {
         write!(f, "{}", self.0)?;
         let mut cur = self.0.source();
         while let Some(cause) = cur {
-            write!(f, ": {cause}")?;
+            if !cause.is::<PermanentMarker>() {
+                write!(f, ": {cause}")?;
+            }
             cur = cause.source();
         }
         Ok(())

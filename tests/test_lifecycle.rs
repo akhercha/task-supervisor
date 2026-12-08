@@ -155,12 +155,120 @@ async fn permanent_error_skips_retries_and_marks_task_dead() {
     sleep_ms(100).await;
     let info = handle.task_info("auth").await.unwrap();
     assert_eq!(info.status, TaskStatus::Dead);
+    assert_eq!(info.consecutive_failures, 1);
+    assert_eq!(info.total_failures, 1);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert_eq!(
         info.last_failure,
         Some(FailureKind::Error(Arc::from("invalid API key")))
     );
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_error_survives_anyhow_conversion_and_context_wrapping() {
+    use anyhow::Context;
+
+    fn fail_bare_anyhow() -> anyhow::Result<()> {
+        Err(PermanentError::new("bad credentials").into())
+    }
+
+    pause();
+    let a_runs = Arc::new(AtomicUsize::new(0));
+    let b_runs = Arc::new(AtomicUsize::new(0));
+    let ar = Arc::clone(&a_runs);
+    let br = Arc::clone(&b_runs);
+
+    let handle = SupervisorBuilder::new()
+        .with_unlimited_restarts()
+        .with_task(
+            "bare_anyhow",
+            task_fn(move |_cancel| {
+                let ar = Arc::clone(&ar);
+                async move {
+                    ar.fetch_add(1, Ordering::SeqCst);
+                    fail_bare_anyhow()?;
+                    Ok(())
+                }
+            }),
+        )
+        .with_task(
+            "context_anyhow",
+            task_fn(move |_cancel| {
+                let br = Arc::clone(&br);
+                async move {
+                    br.fetch_add(1, Ordering::SeqCst);
+                    fail_bare_anyhow().context("handshake failed")?;
+                    Ok(())
+                }
+            }),
+        )
+        .spawn();
+
+    sleep_ms(100).await;
+    assert_eq!(
+        handle.task_status("bare_anyhow").await.unwrap(),
+        TaskStatus::Dead
+    );
+    assert_eq!(
+        handle.task_status("context_anyhow").await.unwrap(),
+        TaskStatus::Dead
+    );
+    assert_eq!(a_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(b_runs.load(Ordering::SeqCst), 1);
+    let msg = handle
+        .task_info("context_anyhow")
+        .await
+        .unwrap()
+        .last_failure
+        .unwrap()
+        .to_string();
+    assert_eq!(msg, "handshake failed: bad credentials");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn healthy_after_zero_resets_backoff_and_panicking_listener_is_isolated() {
+    pause();
+    let runs_counter = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&runs_counter);
+    let steady = Cooperative::default();
+
+    let handle = SupervisorBuilder::new()
+        .with_restart_limit(1, Duration::ZERO)
+        .with_base_restart_delay(Duration::from_millis(20))
+        .with_restart_jitter(0.0)
+        .with_event_listener(|_ev| panic!("metrics callback bug"))
+        .with_task("steady", steady.clone())
+        .with_task(
+            "flaky",
+            task_fn(move |_cancel| {
+                let rc = Arc::clone(&rc);
+                async move {
+                    let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 4 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Err("transient".into())
+                    } else {
+                        Ok(())
+                    }
+                }
+            }),
+        )
+        .spawn();
+
+    sleep_ms(200).await;
+    assert_eq!(
+        handle.task_status("flaky").await.unwrap(),
+        TaskStatus::Completed
+    );
+    assert_eq!(runs_counter.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        handle.task_status("steady").await.unwrap(),
+        TaskStatus::Running
+    );
+    handle.shutdown().await.unwrap();
+    assert!(steady.stopped.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -429,6 +537,7 @@ async fn huge_restart_delay_keeps_task_in_backoff() {
     let handle = SupervisorBuilder::new()
         .with_base_restart_delay(Duration::MAX)
         .with_max_restart_delay(Duration::MAX)
+        .with_restart_jitter(1e-17)
         .with_task("t", Failing::default())
         .spawn();
 

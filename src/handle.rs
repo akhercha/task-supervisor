@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{
     policy::TaskPolicy,
     supervisor::{Outcome, SupervisorError},
-    task::{DynTask, IntoTaskName, Reply, SupervisedTask, TaskInfo, TaskStatus},
+    task::{DynTask, IntoTaskName, Reply, StopAction, SupervisedTask, TaskInfo, TaskStatus},
 };
 
 /// Reason a [`SupervisorHandle`] command could not be fulfilled.
@@ -34,22 +34,9 @@ pub(crate) enum Message {
         policy: Option<TaskPolicy>,
         reply: Reply<()>,
     },
-    ReplaceTask {
-        name: Arc<str>,
-        task: Box<dyn DynTask>,
-        policy: Option<TaskPolicy>,
-        reply: Reply<()>,
-    },
-    RestartTask {
+    ControlTask {
         name: Box<str>,
-        reply: Reply<()>,
-    },
-    KillTask {
-        name: Box<str>,
-        reply: Reply<()>,
-    },
-    RemoveTask {
-        name: Box<str>,
+        action: StopAction,
         reply: Reply<()>,
     },
     TaskStatus {
@@ -93,7 +80,7 @@ impl SupervisorWaiter {
     /// Returns the supervisor outcome if it has already exited.
     #[must_use]
     pub fn try_outcome(&self) -> Option<Outcome> {
-        self.outcome.borrow().clone()
+        read_outcome(&self.outcome)
     }
 }
 
@@ -162,7 +149,7 @@ impl SupervisorHandle {
     }
 
     /// Replaces an existing task's implementation, keeping its current [`TaskPolicy`],
-    /// resets its failure counters, and starts a fresh run.
+    /// clears its failure history, and starts a fresh run.
     ///
     /// If the task is currently running, it is cancelled first (bounded by `stop_timeout`).
     ///
@@ -173,20 +160,21 @@ impl SupervisorHandle {
     /// [`SupervisorHandleError::Closed`] if the supervisor shuts down first.
     pub async fn replace_task(
         &self,
-        name: impl IntoTaskName,
+        name: &str,
         task: impl SupervisedTask,
     ) -> Result<(), SupervisorHandleError> {
-        self.request(|reply| Message::ReplaceTask {
-            name: name.into_task_name(),
-            task: task.into_boxed().0,
-            policy: None,
-            reply,
-        })
-        .await?
+        self.control(
+            name,
+            StopAction::Replace {
+                task: task.into_boxed().0,
+                policy: None,
+            },
+        )
+        .await
     }
 
-    /// Replaces an existing task's implementation and [`TaskPolicy`], resets its
-    /// failure counters, and starts a fresh run.
+    /// Replaces an existing task's implementation and [`TaskPolicy`], clears its
+    /// failure history, and starts a fresh run.
     ///
     /// # Errors
     ///
@@ -195,17 +183,18 @@ impl SupervisorHandle {
     /// [`SupervisorHandleError::Closed`] if the supervisor shuts down first.
     pub async fn replace_task_with_policy(
         &self,
-        name: impl IntoTaskName,
+        name: &str,
         task: impl SupervisedTask,
         policy: TaskPolicy,
     ) -> Result<(), SupervisorHandleError> {
-        self.request(|reply| Message::ReplaceTask {
-            name: name.into_task_name(),
-            task: task.into_boxed().0,
-            policy: Some(policy),
-            reply,
-        })
-        .await?
+        self.control(
+            name,
+            StopAction::Replace {
+                task: task.into_boxed().0,
+                policy: Some(policy),
+            },
+        )
+        .await
     }
 
     /// Restarts an existing task with reset consecutive failures and resolves
@@ -217,11 +206,7 @@ impl SupervisorHandle {
     /// [`SupervisorHandleError::Superseded`] if overridden while stopping, or
     /// [`SupervisorHandleError::Closed`] if the supervisor shuts down first.
     pub async fn restart_task(&self, name: &str) -> Result<(), SupervisorHandleError> {
-        self.request(|reply| Message::RestartTask {
-            name: Box::from(name),
-            reply,
-        })
-        .await?
+        self.control(name, StopAction::Restart).await
     }
 
     /// Stops a task and resolves once it is [`Killed`](TaskStatus::Killed)
@@ -233,11 +218,7 @@ impl SupervisorHandle {
     /// [`SupervisorHandleError::Superseded`] if overridden while stopping, or
     /// [`SupervisorHandleError::Closed`] if the supervisor has shut down.
     pub async fn kill_task(&self, name: &str) -> Result<(), SupervisorHandleError> {
-        self.request(|reply| Message::KillTask {
-            name: Box::from(name),
-            reply,
-        })
-        .await?
+        self.control(name, StopAction::Kill).await
     }
 
     /// Stops a task if active and removes its slot from the supervisor,
@@ -249,11 +230,7 @@ impl SupervisorHandle {
     /// [`SupervisorHandleError::Superseded`] if overridden while stopping, or
     /// [`SupervisorHandleError::Closed`] if the supervisor has shut down.
     pub async fn remove_task(&self, name: &str) -> Result<(), SupervisorHandleError> {
-        self.request(|reply| Message::RemoveTask {
-            name: Box::from(name),
-            reply,
-        })
-        .await?
+        self.control(name, StopAction::Remove).await
     }
 
     /// Current status of `name`.
@@ -313,7 +290,7 @@ impl SupervisorHandle {
     /// Returns the supervisor outcome if it has already exited.
     #[must_use]
     pub fn try_outcome(&self) -> Option<Outcome> {
-        self.outcome.borrow().clone()
+        read_outcome(&self.outcome)
     }
 
     /// Creates a [`SupervisorWaiter`] that can await supervisor exit without
@@ -346,6 +323,15 @@ impl SupervisorHandle {
         wait_on_outcome(self.outcome.clone()).await
     }
 
+    async fn control(&self, name: &str, action: StopAction) -> Result<(), SupervisorHandleError> {
+        self.request(|reply| Message::ControlTask {
+            name: Box::from(name),
+            action,
+            reply,
+        })
+        .await?
+    }
+
     async fn request<T>(
         &self,
         message: impl FnOnce(oneshot::Sender<T>) -> Message,
@@ -356,6 +342,16 @@ impl SupervisorHandle {
             .map_err(|_| SupervisorHandleError::Closed)?;
         response.await.map_err(|_| SupervisorHandleError::Closed)
     }
+}
+
+fn read_outcome(outcome: &watch::Receiver<Option<Outcome>>) -> Option<Outcome> {
+    if let Some(res) = outcome.borrow().clone() {
+        return Some(res);
+    }
+    if outcome.has_changed().is_err() {
+        return Some(Err(SupervisorError::Aborted));
+    }
+    None
 }
 
 async fn wait_on_outcome(mut outcome: watch::Receiver<Option<Outcome>>) -> Outcome {
@@ -373,7 +369,7 @@ impl fmt::Debug for SupervisorHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SupervisorHandle")
             .field("closed", &self.tx.is_closed())
-            .field("exited", &self.outcome.borrow().is_some())
+            .field("exited", &read_outcome(&self.outcome).is_some())
             .finish()
     }
 }

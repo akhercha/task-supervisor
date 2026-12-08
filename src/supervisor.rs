@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap},
+    collections::{hash_map::Entry, BinaryHeap, HashMap},
     future::{poll_fn, Future},
     ops::ControlFlow,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -23,8 +23,8 @@ use crate::{
     handle::{Message, SupervisorHandle, SupervisorHandleError},
     policy::TaskPolicy,
     task::{
-        panic_message, DynTask, FailureKind, Reply, RunExit, RunOutcome, Slot, StopTarget,
-        SupervisorEvent, TaskStatus,
+        panic_message, DynTask, FailureKind, PendingStop, Reply, RunExit, RunOutcome, Slot,
+        StopAction, SupervisorEvent, TaskStatus,
     },
 };
 
@@ -52,8 +52,7 @@ pub enum SupervisorError {
         /// Configured threshold fraction in `0.0..=1.0`.
         threshold: f64,
     },
-    /// The supervisor event loop panicked (indicates a bug in this crate or an
-    /// event listener panic).
+    /// The supervisor event loop panicked (indicates a bug in this crate).
     #[error("supervisor panicked: {0}")]
     Panicked(String),
     /// The Tokio runtime shut down before the supervisor finished exiting.
@@ -81,15 +80,16 @@ pub(crate) struct GlobalConfig {
 
 struct Timer {
     deadline: Instant,
-    name: Arc<str>,
+    slot_id: u64,
     generation: u64,
+    name: Arc<str>,
 }
 
 impl PartialEq for Timer {
     fn eq(&self, other: &Self) -> bool {
         self.deadline == other.deadline
+            && self.slot_id == other.slot_id
             && self.generation == other.generation
-            && self.name == other.name
     }
 }
 
@@ -106,8 +106,8 @@ impl Ord for Timer {
         other
             .deadline
             .cmp(&self.deadline)
+            .then_with(|| other.slot_id.cmp(&self.slot_id))
             .then_with(|| other.generation.cmp(&self.generation))
-            .then_with(|| other.name.cmp(&self.name))
     }
 }
 
@@ -116,6 +116,7 @@ pub(crate) struct Supervisor {
     config: GlobalConfig,
     runs: JoinSet<RunExit>,
     timers: BinaryHeap<Timer>,
+    next_slot_id: u64,
 }
 
 impl Supervisor {
@@ -132,6 +133,7 @@ impl Supervisor {
             config,
             runs: JoinSet::new(),
             timers: BinaryHeap::new(),
+            next_slot_id: 0,
         };
 
         let driver = async move {
@@ -170,11 +172,7 @@ impl Supervisor {
         let default_policy = self.config.default_policy;
         for entry in initial {
             let policy = entry.policy.unwrap_or(default_policy);
-            let slot = self
-                .tasks
-                .entry(Arc::clone(&entry.name))
-                .or_insert_with(|| Slot::new(entry.name, entry.task, policy));
-            start_run(slot, &self.config, &mut self.runs);
+            let _ = self.insert_and_start(entry.name, entry.task, policy);
         }
 
         let outcome = loop {
@@ -220,16 +218,15 @@ impl Supervisor {
                 task,
                 policy,
                 reply,
-            } => self.handle_add(name, task, policy, reply),
-            Message::ReplaceTask {
+            } => {
+                let policy = policy.unwrap_or(self.config.default_policy);
+                let _ = reply.send(self.insert_and_start(name, task, policy));
+            }
+            Message::ControlTask {
                 name,
-                task,
-                policy,
+                action,
                 reply,
-            } => self.handle_replace(&name, task, policy, reply),
-            Message::RestartTask { name, reply } => self.handle_restart(name, reply),
-            Message::KillTask { name, reply } => self.handle_kill(name, reply),
-            Message::RemoveTask { name, reply } => return self.handle_remove(name, reply),
+            } => return self.handle_control(name, action, reply),
             Message::TaskStatus { name, reply } => {
                 let res = self
                     .tasks
@@ -270,201 +267,141 @@ impl Supervisor {
         ControlFlow::Continue(())
     }
 
-    fn handle_add(
+    fn insert_and_start(
         &mut self,
         name: Arc<str>,
         task: Box<dyn DynTask>,
-        policy: Option<TaskPolicy>,
-        reply: Reply<()>,
-    ) {
-        let result = if self.tasks.contains_key(&*name) {
-            Err(SupervisorHandleError::TaskAlreadyExists(name.to_string()))
-        } else {
-            let policy = policy.unwrap_or(self.config.default_policy);
-            let slot = self
-                .tasks
-                .entry(Arc::clone(&name))
-                .or_insert_with(|| Slot::new(name, task, policy));
-            start_run(slot, &self.config, &mut self.runs);
-            Ok(())
-        };
-        let _ = reply.send(result);
+        policy: TaskPolicy,
+    ) -> Result<(), SupervisorHandleError> {
+        match self.tasks.entry(Arc::clone(&name)) {
+            Entry::Occupied(_) => Err(SupervisorHandleError::TaskAlreadyExists(name.to_string())),
+            Entry::Vacant(vacant) => {
+                self.next_slot_id += 1;
+                let slot = vacant.insert(Slot::new(self.next_slot_id, name, task, policy));
+                start_run(slot, &self.config, &mut self.runs);
+                Ok(())
+            }
+        }
     }
 
-    fn handle_replace(
+    fn handle_control(
         &mut self,
-        name: &str,
-        task: Box<dyn DynTask>,
-        policy: Option<TaskPolicy>,
+        name: Box<str>,
+        action: StopAction,
         reply: Reply<()>,
-    ) {
-        let Some(slot) = self.tasks.get_mut(name) else {
-            let _ = reply.send(Err(SupervisorHandleError::TaskNotFound(name.to_owned())));
-            return;
-        };
-        info!(task = %name, "replace requested");
-        slot.consecutive_failures = 0;
-        match slot.status {
-            TaskStatus::Running => {
-                slot.cancel_active();
-                slot.stop_target = Some(StopTarget::Restart {
-                    replacement: Some(task),
-                    policy,
-                    waiters: vec![reply],
-                });
-            }
-            TaskStatus::Stopping => {
-                if let Some(prev) = slot.stop_target.take() {
-                    prev.supersede(name);
-                }
-                slot.stop_target = Some(StopTarget::Restart {
-                    replacement: Some(task),
-                    policy,
-                    waiters: vec![reply],
-                });
-            }
-            TaskStatus::Restarting
-            | TaskStatus::Completed
-            | TaskStatus::Killed
-            | TaskStatus::Dead => {
-                if let Some(new_policy) = policy {
-                    slot.policy = new_policy;
-                }
-                slot.task = Some(task);
-                start_run(slot, &self.config, &mut self.runs);
-                let _ = reply.send(Ok(()));
-                self.maybe_compact_timers();
-            }
-        }
-    }
-
-    fn handle_restart(&mut self, name: Box<str>, reply: Reply<()>) {
-        let Some(slot) = self.tasks.get_mut(&*name) else {
-            let _ = reply.send(Err(SupervisorHandleError::TaskNotFound(name.into_string())));
-            return;
-        };
-        info!(task = %name, "restart requested");
-        slot.consecutive_failures = 0;
-        match slot.status {
-            TaskStatus::Running => {
-                slot.cancel_active();
-                slot.stop_target = Some(StopTarget::Restart {
-                    replacement: None,
-                    policy: None,
-                    waiters: vec![reply],
-                });
-            }
-            TaskStatus::Stopping => {
-                if let Some(StopTarget::Restart {
-                    replacement: None,
-                    policy: None,
-                    waiters,
-                }) = &mut slot.stop_target
-                {
-                    waiters.push(reply);
-                } else {
-                    if let Some(prev) = slot.stop_target.take() {
-                        prev.supersede(&name);
-                    }
-                    slot.stop_target = Some(StopTarget::Restart {
-                        replacement: None,
-                        policy: None,
-                        waiters: vec![reply],
-                    });
-                }
-            }
-            TaskStatus::Restarting
-            | TaskStatus::Completed
-            | TaskStatus::Killed
-            | TaskStatus::Dead => {
-                start_run(slot, &self.config, &mut self.runs);
-                let _ = reply.send(Ok(()));
-                self.maybe_compact_timers();
-            }
-        }
-    }
-
-    fn handle_kill(&mut self, name: Box<str>, reply: Reply<()>) {
-        let Some(slot) = self.tasks.get_mut(&*name) else {
-            let _ = reply.send(Err(SupervisorHandleError::TaskNotFound(name.into_string())));
-            return;
-        };
-        info!(task = %name, "kill requested");
-        match slot.status {
-            TaskStatus::Running => {
-                slot.cancel_active();
-                slot.stop_target = Some(StopTarget::Kill {
-                    waiters: vec![reply],
-                });
-            }
-            TaskStatus::Stopping => {
-                if let Some(StopTarget::Kill { waiters }) = &mut slot.stop_target {
-                    waiters.push(reply);
-                } else {
-                    if let Some(prev) = slot.stop_target.take() {
-                        prev.supersede(&name);
-                    }
-                    slot.stop_target = Some(StopTarget::Kill {
-                        waiters: vec![reply],
-                    });
-                }
-            }
-            TaskStatus::Restarting | TaskStatus::Completed | TaskStatus::Dead => {
-                slot.status = TaskStatus::Killed;
-                let slot_name = &slot.name;
-                emit(&self.config, || SupervisorEvent::TaskKilled {
-                    task: Arc::clone(slot_name),
-                    timed_out: false,
-                });
-                let _ = reply.send(Ok(()));
-                self.maybe_compact_timers();
-            }
-            TaskStatus::Killed => {
-                let _ = reply.send(Ok(()));
-            }
-        }
-    }
-
-    fn handle_remove(&mut self, name: Box<str>, reply: Reply<()>) -> ControlFlow<Outcome> {
+    ) -> ControlFlow<Outcome> {
         let Some(slot) = self.tasks.get_mut(&*name) else {
             let _ = reply.send(Err(SupervisorHandleError::TaskNotFound(name.into_string())));
             return ControlFlow::Continue(());
         };
-        info!(task = %name, "remove requested");
+        info!(task = %name, "{}", action.label());
+
         match slot.status {
             TaskStatus::Running => {
                 slot.cancel_active();
-                slot.stop_target = Some(StopTarget::Remove {
+                slot.pending_stop = Some(PendingStop {
+                    action,
                     waiters: vec![reply],
                 });
                 ControlFlow::Continue(())
             }
             TaskStatus::Stopping => {
-                if let Some(StopTarget::Remove { waiters }) = &mut slot.stop_target {
-                    waiters.push(reply);
-                } else {
-                    if let Some(prev) = slot.stop_target.take() {
-                        prev.supersede(&name);
+                if let Some(pending) = &mut slot.pending_stop {
+                    if pending.action.can_coalesce_with(&action) {
+                        pending.waiters.push(reply);
+                        return ControlFlow::Continue(());
                     }
-                    slot.stop_target = Some(StopTarget::Remove {
-                        waiters: vec![reply],
-                    });
                 }
+                if let Some(prev) = slot.pending_stop.take() {
+                    prev.supersede(&name);
+                }
+                slot.pending_stop = Some(PendingStop {
+                    action,
+                    waiters: vec![reply],
+                });
                 ControlFlow::Continue(())
             }
             TaskStatus::Restarting
             | TaskStatus::Completed
             | TaskStatus::Killed
             | TaskStatus::Dead => {
-                let removed = self.tasks.remove(&*name).expect("slot existed");
-                emit(&self.config, || SupervisorEvent::TaskRemoved {
-                    task: Arc::clone(&removed.name),
-                });
-                let _ = reply.send(Ok(()));
+                if slot.status == TaskStatus::Killed && matches!(action, StopAction::Kill) {
+                    let _ = reply.send(Ok(()));
+                    return ControlFlow::Continue(());
+                }
+                let flow = self.apply_stop_action(&name, action, vec![reply], false, true);
                 self.maybe_compact_timers();
-                self.check_threshold()
+                flow
             }
         }
+    }
+
+    fn apply_stop_action(
+        &mut self,
+        name: &str,
+        action: StopAction,
+        waiters: Vec<Reply<()>>,
+        timed_out: bool,
+        allow_restart: bool,
+    ) -> ControlFlow<Outcome> {
+        match action {
+            StopAction::Kill => {
+                if let Some(slot) = self.tasks.get_mut(name) {
+                    slot.status = TaskStatus::Killed;
+                    let slot_name = &slot.name;
+                    emit(&self.config, || SupervisorEvent::TaskKilled {
+                        task: Arc::clone(slot_name),
+                        timed_out,
+                    });
+                }
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+            StopAction::Restart if allow_restart => {
+                if let Some(slot) = self.tasks.get_mut(name) {
+                    slot.consecutive_failures = 0;
+                    start_run(slot, &self.config, &mut self.runs);
+                }
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+            StopAction::Replace { task, policy } if allow_restart => {
+                if let Some(slot) = self.tasks.get_mut(name) {
+                    if let Some(new_policy) = policy {
+                        slot.policy = new_policy;
+                    }
+                    slot.task = Some(task);
+                    slot.consecutive_failures = 0;
+                    slot.total_failures = 0;
+                    slot.last_failure = None;
+                    start_run(slot, &self.config, &mut self.runs);
+                }
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+            StopAction::Remove => {
+                if let Some(removed) = self.tasks.remove(name) {
+                    emit(&self.config, || SupervisorEvent::TaskRemoved {
+                        task: Arc::clone(&removed.name),
+                    });
+                }
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(()));
+                }
+                if allow_restart {
+                    return self.check_threshold();
+                }
+            }
+            StopAction::Restart | StopAction::Replace { .. } => {
+                if let Some(slot) = self.tasks.get_mut(name) {
+                    slot.status = TaskStatus::Killed;
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn on_run_exit(&mut self, exit: RunExit) -> ControlFlow<Outcome> {
@@ -473,15 +410,18 @@ impl Supervisor {
             task,
             outcome,
         } = exit;
+        if self
+            .tasks
+            .get(&*name)
+            .is_some_and(|s| s.status == TaskStatus::Stopping)
+        {
+            return self.finish_stopped_run(&name, task, &outcome, true);
+        }
+
         let Some(slot) = self.tasks.get_mut(&*name) else {
             return ControlFlow::Continue(());
         };
         slot.cancel = None;
-
-        if slot.status == TaskStatus::Stopping {
-            return self.finish_stopped_run(&name, task, &outcome, true);
-        }
-
         slot.task = Some(task);
 
         let (failure, permanent) = match outcome {
@@ -516,57 +456,25 @@ impl Supervisor {
         let Some(slot) = self.tasks.get_mut(name) else {
             return ControlFlow::Continue(());
         };
-        if timed_out {
+        slot.cancel = None;
+        slot.task = Some(task);
+        let is_replace = matches!(
+            slot.pending_stop,
+            Some(PendingStop {
+                action: StopAction::Replace { .. },
+                ..
+            })
+        );
+        if timed_out && !is_replace {
             slot.total_failures += 1;
             slot.last_failure = Some(FailureKind::StopTimedOut);
         }
-        match slot.stop_target.take() {
-            Some(StopTarget::Kill { waiters }) => {
-                slot.task = Some(task);
-                slot.status = TaskStatus::Killed;
-                let slot_name = &slot.name;
-                emit(&self.config, || SupervisorEvent::TaskKilled {
-                    task: Arc::clone(slot_name),
-                    timed_out,
-                });
-                for waiter in waiters {
-                    let _ = waiter.send(Ok(()));
-                }
-            }
-            Some(StopTarget::Restart {
-                replacement,
-                policy,
-                waiters,
-            }) if allow_restart => {
-                if let Some(new_policy) = policy {
-                    slot.policy = new_policy;
-                }
-                slot.task = Some(replacement.unwrap_or(task));
-                slot.consecutive_failures = 0;
-                start_run(slot, &self.config, &mut self.runs);
-                for waiter in waiters {
-                    let _ = waiter.send(Ok(()));
-                }
-            }
-            Some(StopTarget::Remove { waiters }) => {
-                drop(task);
-                let removed = self.tasks.remove(name).expect("slot existed");
-                emit(&self.config, || SupervisorEvent::TaskRemoved {
-                    task: Arc::clone(&removed.name),
-                });
-                for waiter in waiters {
-                    let _ = waiter.send(Ok(()));
-                }
-                if allow_restart {
-                    return self.check_threshold();
-                }
-            }
-            Some(StopTarget::Restart { .. }) | None => {
-                slot.task = Some(task);
-                slot.status = TaskStatus::Killed;
-            }
+        if let Some(PendingStop { action, waiters }) = slot.pending_stop.take() {
+            self.apply_stop_action(name, action, waiters, timed_out, allow_restart)
+        } else {
+            slot.status = TaskStatus::Killed;
+            ControlFlow::Continue(())
         }
-        ControlFlow::Continue(())
     }
 
     fn schedule_retry_or_die(
@@ -582,32 +490,25 @@ impl Supervisor {
         let uptime = slot
             .last_started_at
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        if !slot.policy.healthy_after.is_zero() && uptime >= slot.policy.healthy_after {
+        if uptime >= slot.policy.healthy_after {
             slot.consecutive_failures = 0;
         }
 
+        let streak = slot.consecutive_failures;
+        slot.consecutive_failures = streak.saturating_add(1);
         slot.total_failures += 1;
 
-        if permanent {
-            error!(task = %name, error = %failure, "failed with permanent error; task is dead");
-            slot.status = TaskStatus::Dead;
-            let slot_name = &slot.name;
-            emit(&self.config, || SupervisorEvent::TaskDead {
-                task: Arc::clone(slot_name),
-                failure: failure.clone(),
-            });
-            slot.last_failure = Some(failure);
-            return self.check_threshold();
-        }
-
-        let streak = slot.consecutive_failures;
-        if slot.policy.max_restarts.is_some_and(|max| streak >= max) {
-            error!(
-                task = %name,
-                error = %failure,
-                consecutive_failures = streak,
-                "failed; restart limit reached, task is dead"
-            );
+        if permanent || slot.policy.max_restarts.is_some_and(|max| streak >= max) {
+            if permanent {
+                error!(task = %name, error = %failure, "failed with permanent error; task is dead");
+            } else {
+                error!(
+                    task = %name,
+                    error = %failure,
+                    consecutive_failures = slot.consecutive_failures,
+                    "failed; restart limit reached, task is dead"
+                );
+            }
             slot.status = TaskStatus::Dead;
             let slot_name = &slot.name;
             emit(&self.config, || SupervisorEvent::TaskDead {
@@ -619,7 +520,6 @@ impl Supervisor {
         }
 
         let delay = slot.policy.backoff_delay(streak);
-        slot.consecutive_failures = streak.saturating_add(1);
         warn!(
             task = %name,
             error = %failure,
@@ -641,8 +541,9 @@ impl Supervisor {
             slot.status = TaskStatus::Restarting;
             self.timers.push(Timer {
                 deadline: now.checked_add(delay).unwrap_or_else(|| far_future(now)),
-                name: Arc::clone(&slot.name),
+                slot_id: slot.id,
                 generation: slot.generation,
+                name: Arc::clone(&slot.name),
             });
         }
         ControlFlow::Continue(())
@@ -657,7 +558,10 @@ impl Supervisor {
             let Some(slot) = self.tasks.get_mut(&timer.name) else {
                 continue;
             };
-            if slot.status == TaskStatus::Restarting && slot.generation == timer.generation {
+            if slot.status == TaskStatus::Restarting
+                && slot.id == timer.slot_id
+                && slot.generation == timer.generation
+            {
                 start_run(slot, &self.config, &mut self.runs);
             }
         }
@@ -673,7 +577,9 @@ impl Supervisor {
             .drain()
             .filter(|t| {
                 tasks.get(&t.name).is_some_and(|s| {
-                    s.status == TaskStatus::Restarting && s.generation == t.generation
+                    s.status == TaskStatus::Restarting
+                        && s.id == t.slot_id
+                        && s.generation == t.generation
                 })
             })
             .collect();
@@ -712,11 +618,13 @@ impl Supervisor {
             match slot.status {
                 TaskStatus::Running => {
                     slot.cancel_active();
-                    slot.stop_target = None;
+                    slot.pending_stop = None;
                 }
                 TaskStatus::Stopping => {
-                    if matches!(slot.stop_target, Some(StopTarget::Restart { .. })) {
-                        slot.stop_target = None;
+                    if slot.pending_stop.as_ref().is_some_and(|p| {
+                        matches!(p.action, StopAction::Restart | StopAction::Replace { .. })
+                    }) {
+                        slot.pending_stop = None;
                     }
                 }
                 TaskStatus::Restarting => {
@@ -735,9 +643,6 @@ impl Supervisor {
             else {
                 continue;
             };
-            if let Some(slot) = self.tasks.get_mut(&*name) {
-                slot.cancel = None;
-            }
             let _ = self.finish_stopped_run(&name, task, &outcome, false);
         }
 
@@ -783,7 +688,7 @@ fn start_run(slot: &mut Slot, config: &GlobalConfig, runs: &mut JoinSet<RunExit>
     slot.cancel = Some(cancel);
     slot.generation = generation;
     slot.last_started_at = Some(Instant::now());
-    slot.stop_target = None;
+    slot.pending_stop = None;
     info!(task = %slot.name, generation, "started");
     let slot_name = &slot.name;
     emit(config, || SupervisorEvent::TaskStarted {
@@ -795,7 +700,10 @@ fn start_run(slot: &mut Slot, config: &GlobalConfig, runs: &mut JoinSet<RunExit>
 #[inline]
 fn emit(config: &GlobalConfig, make: impl FnOnce() -> SupervisorEvent) {
     if let Some(listener) = &config.on_event {
-        listener(&make());
+        let event = make();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| listener(&event))) {
+            warn!(panic = %panic_message(&*payload), "event listener panicked");
+        }
     }
 }
 

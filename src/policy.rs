@@ -8,7 +8,7 @@ use std::{
 ///
 /// | Setting | Default |
 /// | --- | --- |
-/// | `restart_limit` | 5 failures before a `60s` healthy run |
+/// | `max_restarts` / `healthy_after` | 5 restarts (6 failures) before a `60s` healthy run |
 /// | `base_restart_delay` | `1s` |
 /// | `max_restart_delay` | `30s` |
 /// | `restart_jitter` | `0.1` |
@@ -162,5 +162,6 @@ fn jitter(delay: Duration, fraction: f64) -> Duration {
     let bits = RandomState::new().build_hasher().finish() >> 11;
     #[allow(clippy::cast_precision_loss)]
     let draw = (bits as f64) * (1.0 / ((1u64 << 53) as f64));
-    delay.mul_f64(1.0 - fraction * draw)
+    let scale = (1.0 - fraction * draw).clamp(0.0, 1.0);
+    Duration::try_from_secs_f64(delay.as_secs_f64() * scale).unwrap_or(delay)
 }
