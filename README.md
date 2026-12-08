@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/task-supervisor.svg)](https://crates.io/crates/task-supervisor)
 [![Docs.rs](https://docs.rs/task-supervisor/badge.svg)](https://docs.rs/task-supervisor)
 
-Keeps long-lived Tokio tasks alive. Restarts them with exponential backoff when they fail or panic, stops them cleanly, and lets you add, restart, kill or inspect them at runtime.
+Keeps long-lived Tokio tasks alive. Restarts them with exponential backoff when they fail or panic, stops them cleanly, and lets you add, replace, restart, kill, remove, or inspect them at runtime.
 
 ```bash
 cargo add task-supervisor
@@ -13,27 +13,37 @@ cargo add task-supervisor
 
 ```rust,no_run
 use std::time::Duration;
-use task_supervisor::{CancellationToken, SupervisedTask, SupervisorBuilder, TaskResult};
+use tokio::sync::mpsc;
+use task_supervisor::{task_fn, CancellationToken, SupervisedTask, SupervisorBuilder, TaskResult};
 
-#[derive(Clone)]
-struct Heartbeat;
+struct Consumer {
+    rx: mpsc::Receiver<String>,
+}
 
-impl SupervisedTask for Heartbeat {
-    async fn run(self, cancel: CancellationToken) -> TaskResult {
-        cancel.run_until_cancelled(async {
-            loop {
-                println!("beat");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }).await;
+impl SupervisedTask for Consumer {
+    async fn run(&mut self, cancel: CancellationToken) -> TaskResult {
+        while let Some(msg) = cancel.run_until_cancelled(self.rx.recv()).await {
+            let Some(msg) = msg else { return Ok(()) };
+            println!("got {msg}");
+        }
         Ok(())
     }
 }
 
 #[tokio::main]
 async fn main() {
+    let (_tx, rx) = mpsc::channel(64);
+
     let handle = SupervisorBuilder::new()
-        .with_task("heartbeat", Heartbeat)
+        .with_task("consumer", Consumer { rx })
+        .with_task("heartbeat", task_fn(|cancel| async move {
+            cancel.run_until_cancelled(async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }).await;
+            Ok(())
+        }))
         .spawn();
 
     tokio::signal::ctrl_c().await.unwrap();
@@ -41,72 +51,84 @@ async fn main() {
 }
 ```
 
-[`examples/simple.rs`](https://github.com/akhercha/task-supervisor/blob/main/examples/simple.rs) shows restarts, runtime control and tracing output.
+[`examples/simple.rs`](https://github.com/akhercha/task-supervisor/blob/main/examples/simple.rs) shows restarts, runtime control, and `tracing` output.
 
 ## How it works
 
 ```text
-           add_task / with_task
-                    │
-                    ▼
-  ┌────────────► Running ──── Ok(()) ────► Completed
-  │                 │
-  │            Err / panic
-  │                 │
-  │                 ▼
-  │            Restarting ── limit reached ──► Dead
-  │                 │
-  └─── backoff ─────┘
+            add_task / with_task
+                     │
+                     ▼
+   ┌────────────► Running ──── Ok(()) ─────────────► Completed
+   │                 │
+   │            PermanentError ────────────────────► Dead
+   │                 │
+   │            Err / panic
+   │                 │
+   │                 ▼
+   │            Restarting ── limit reached ───────► Dead
+   │                 │
+   └─── backoff ─────┘
 
-  kill / restart / shutdown on a Running task: Stopping, then Dead or a new Running
+   kill_task: Stopping ──► Killed
+   restart_task / replace_task: Stopping ──► Running
+   remove_task: Stopping ──► (slot removed)
 ```
 
-* Each run gets a fresh clone of the registered task. Owned fields reset on every run; `Arc` fields are shared.
-* A failed run restarts after `base_restart_delay * 2^n`, capped at `max_restart_delay`, where `n` is the number of restarts in the current `restart_limit` window, minus a random jitter of up to `restart_jitter`. One restart too many and the task is `Dead`.
-* Stopping a task cancels its `CancellationToken`. The run has `stop_timeout` to return; then its future is dropped.
+* `SupervisedTask::run(&mut self, cancel)` reuses the same task instance across restarts, so tasks can own non-`Clone` handles (`mpsc::Receiver`, `TcpListener`). Wrap a task in `Cloned(task)` to reset owned fields from a fresh clone on every run, or use `task_fn` for closures and `BoxedTask` for heterogeneous collections.
+* A failed run restarts after `base_restart_delay * 2^n` (capped at `max_restart_delay`, minus random jitter up to `restart_jitter`), where `n` is the consecutive failure count. A run that stays alive for at least `healthy_after` resets `n` to `0`. Exceeding `max_restarts` or returning `PermanentError` marks the task `Dead`.
+* Stopping a task cancels its `CancellationToken`. The run has `stop_timeout` to return before its future is dropped.
 
 ## Handling cancellation
 
-Pick the cheapest that fits:
-
-* **Ignore the token.** `run(self, _cancel: CancellationToken)`. Kill, restart and shutdown wait `stop_timeout` (5 s by default) before dropping the run. Nothing else changes.
-* **`cancel.run_until_cancelled(work).await`** as in the example. The run stops at its next `.await`, no cleanup.
-* **`tokio::select!` on `cancel.cancelled()`** when there is something to flush or close after cancellation. This is the only case that needs it.
-* Panics inside `run` are caught and count as failures.
-* Dropping the last `SupervisorHandle` shuts the supervisor down.
+* **Ignore the token.** `run(&mut self, _cancel: CancellationToken)`. Kill, restart, and shutdown wait `stop_timeout` (5s by default) before dropping the run.
+* **`cancel.run_until_cancelled(work).await`** stops at the next `.await` when no cleanup is needed.
+* **`tokio::select!` on `cancel.cancelled()`** lets you flush or close resources before returning.
+* Panics in `run` (including setup and future destructors) are caught and handled as task failures.
+* Dropping the last `SupervisorHandle` triggers graceful shutdown. Call `handle.waiter()` beforehand to await completion without keeping the supervisor alive.
 
 ## Configuration
 
-| `SupervisorBuilder` method      | Default  | Meaning |
-| ------------------------------- | -------- | ------- |
-| `with_restart_limit(n, window)` | 5 in 60s | Max restarts within any `window`. `with_unlimited_restarts()` removes the limit. |
-| `with_base_restart_delay(d)`    | 1s       | Delay before the first restart in a window; doubles each time. |
-| `with_max_restart_delay(d)`     | 30s      | Cap on the restart delay. |
-| `with_restart_jitter(f)`        | 0.1      | Shortens each delay by up to `f` of itself, at random. `0.0` disables. |
-| `with_stop_timeout(d)`          | 5s       | Time a cancelled run gets before being dropped. |
-| `with_dead_tasks_threshold(f)`  | off      | Shut down once `dead / total >= f` and at least one task is dead. Kills count. |
+`SupervisorBuilder` configures the default `TaskPolicy` and supervisor-wide options. Pass a `TaskPolicy` to `with_task_policy`, `add_task_with_policy`, or `replace_task_with_policy` to override retry and timeout settings per task.
+
+| Method | Default | Meaning |
+| --- | --- | --- |
+| `with_restart_limit(n, healthy_after)` | 5, 60s | Max consecutive restarts; a run surviving `healthy_after` resets the counter. `0` disables restarts; `Duration::MAX` never resets. |
+| `with_unlimited_restarts()` | off | Never stop restarting a failing task. |
+| `with_healthy_after(d)` | 60s | Continuous uptime required to reset consecutive failures and backoff. |
+| `with_base_restart_delay(d)` | 1s | Delay before the first restart; doubles on each consecutive failure. Raises `max_restart_delay` if smaller. |
+| `with_max_restart_delay(d)` | 30s | Cap on the restart delay. Lowers `base_restart_delay` if larger. |
+| `with_restart_jitter(f)` | 0.1 | Shortens each delay by up to `f` (`0.0..=1.0`) at random. `0.0` disables. |
+| `with_stop_timeout(d)` | 5s | Grace period after cancellation before dropping the run future. |
+| `with_dead_tasks_threshold(f)` | off | Shut down once `dead / total >= f` and `dead >= 1`. `Killed` tasks do not count. |
+| `with_event_listener(fn)` | off | Synchronous callback invoked on every `SupervisorEvent`. |
+
+Use `spawn()` on an active Tokio runtime, or `spawn_on(&runtime_handle)` from outside one.
 
 ## Runtime control
 
-`spawn()` returns a `SupervisorHandle`, cheap to clone. Each request resolves when its effect is visible: `add_task` when the task is `Running`, `kill_task` when it is `Dead`, `restart_task` when the new run is `Running`. On a running task, `kill_task` and `restart_task` take up to `stop_timeout`.
+`SupervisorHandle` is cheap to clone. Commands resolve once their effect is visible. If two conflicting stop commands overlap on a `Stopping` task, the earlier caller receives `Err(Superseded)`.
 
-| Method                       | Errors |
-| ---------------------------- | ------ |
+| Method | Errors |
+| --- | --- |
 | `add_task(name, task).await` | `TaskAlreadyExists`, `Closed` |
-| `restart_task(name).await`   | `TaskNotFound`, `Closed` |
-| `kill_task(name).await`      | `TaskNotFound`, `Closed` |
-| `task_status(name).await`    | `TaskNotFound`, `Closed` |
-| `task_statuses().await`      | `Closed` |
-| `shutdown().await`           | `TooManyDeadTasks`, `Panicked`, `Aborted` |
-| `wait().await`               | `TooManyDeadTasks`, `Panicked`, `Aborted` |
+| `add_task_with_policy(name, task, policy).await` | `TaskAlreadyExists`, `Closed` |
+| `replace_task(name, task).await` | `TaskNotFound`, `Superseded`, `Closed` |
+| `replace_task_with_policy(name, task, policy).await` | `TaskNotFound`, `Superseded`, `Closed` |
+| `restart_task(name).await` | `TaskNotFound`, `Superseded`, `Closed` |
+| `kill_task(name).await` | `TaskNotFound`, `Superseded`, `Closed` |
+| `remove_task(name).await` | `TaskNotFound`, `Superseded`, `Closed` |
+| `task_status(name).await` / `task_info(name).await` | `TaskNotFound`, `Closed` |
+| `task_statuses().await` / `task_infos().await` | `Closed` |
+| `shutdown().await` / `wait().await` | `TooManyDeadTasks`, `Panicked`, `Aborted` |
+| `is_closed()` / `try_outcome()` / `waiter()` | synchronous, infallible |
 
-`Closed`: the supervisor has exited. `Aborted`: the Tokio runtime shut down under it. `Panicked`: a bug in this crate.
+## Errors and observability
 
-## Errors and logs
-
-`TaskError` is `Box<dyn Error + Send + Sync>`, so `?` works on any `std::error::Error`, `anyhow::Error` included.
-
-Lifecycle events go through [`tracing`](https://docs.rs/tracing): `info` for start/stop, `warn` for scheduled restarts and errors during cancellation, `error` for dead tasks. No subscriber, no cost.
+* `TaskError` is `Box<dyn Error + Send + Sync>`, so `?` works on any standard error and `anyhow::Error`. Full `.source()` chains are preserved in logs and `TaskInfo::last_failure`.
+* Return `Err(PermanentError::new(err).into())` (or `Err(PermanentError::boxed(err))`) to fail immediately into `TaskStatus::Dead` without retries.
+* `task_info` and `task_infos` return `TaskInfo` (`status`, `generation`, `consecutive_failures`, `total_failures`, `last_failure`).
+* Lifecycle events emit `tracing` records (`info` for start/stop/complete/kill/remove, `warn` for scheduled restarts and stop errors, `error` for dead tasks and threshold shutdowns) and run each task inside a `supervised_task{task, generation}` span.
 
 Breaking changes are listed in the [changelog](https://github.com/akhercha/task-supervisor/blob/main/CHANGELOG.md).
 

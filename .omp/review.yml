@@ -2,11 +2,13 @@
 gates:
   lint: make lint
   test: make test
-  baseline: null   # 0.5.0 rewrote the public API; the pre-change suite cannot compile against it
+  baseline: null   # 0.6.0 updates the public SupervisedTask & TaskStatus API
 
 critical_paths:
   - src/supervisor.rs   # state machine, timers, JoinSet exit handling, shutdown drain
-  - src/handle.rs       # last-drop shutdown, wait/outcome relay
+  - src/task.rs         # monomorphized spawn_run, catch_unwind poll + drop boundary, StopSignal
+  - src/handle.rs       # last-drop shutdown, SupervisorWaiter, outcome relay
+  - src/policy.rs       # consecutive-failure backoff & healthy_after invariants
 
 gate_files:
   - .github/workflows/**
@@ -15,10 +17,11 @@ gate_files:
 
 invariants:
   - "At most one run of a task is alive at any time."
-  - "A Dead or Completed task is never started without an explicit restart_task."
+  - "A Dead, Killed, or Completed task is never started without an explicit restart_task or replace_task."
   - "A stale backoff timer never starts a run."
-  - "shutdown() and kill_task() return within shutdown_timeout of the request."
-  - "Dropping a handle clone while another clone exists never stops the supervisor."
-  - "A panic inside run is reported as a failure, never lost."
+  - "shutdown(), kill_task(), and remove_task() return within stop_timeout of the request without stalling on slower sibling tasks."
+  - "Dropping a handle clone while another clone exists never stops the supervisor; SupervisorWaiter never keeps the supervisor alive."
+  - "A panic in run setup, poll, or future Drop is caught and handled as a task failure, never crashing the supervisor or wedging waiters."
+  - "Killed tasks never trigger dead_tasks_threshold; Superseded commands return Err(Superseded), never Ok(())."
 
 extinct: []
